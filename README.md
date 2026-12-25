@@ -6,13 +6,15 @@ Local AI apps are great, but each one downloads and loads its own models. Three
 apps can mean three downloads and three models in memory, even when they do the
 same job. This project lets apps share one.
 
-> **Status: early experiment.** Only speech works so far, only on macOS, and only
-> while [Hex](https://github.com/anomalyco/hex) is running. Everything here may change.
+> **Status: early experiment, macOS only.** The shared model folder works, but no
+> app uses it yet. Sharing a loaded speech model works only while
+> [Hex](https://github.com/anomalyco/hex) is running. Everything here may change.
 
 ## How we're building it
 
-We adapt real open source apps first and write the spec second, so it describes
-something that works. Changes to each app stay small, optional and easy to
+We build a small shared service, adapt real open source apps to use it, then
+finish the spec, so it describes something that works. See the
+[build plan](docs/plan.md). Changes to each app stay small, optional and easy to
 offer back to its developers. If sharing isn't available, the app uses its own
 model as before.
 
@@ -20,12 +22,25 @@ model as before.
 
 | Part | What it does |
 |---|---|
+| `model-store` | Rust library and command-line tool for one shared folder of models |
 | `SharedSpeech` | Swift package that turns speech into text with a model another app already has loaded |
 | `speech-probe` | Command-line tool to try it |
 | [`docs/measurements.md`](docs/measurements.md) | What we measured, and how |
-| [`docs/model-store-spec-draft.md`](docs/model-store-spec-draft.md) | Draft rules for sharing model files on disk. Not implemented here yet |
+| [`docs/model-store-spec-draft.md`](docs/model-store-spec-draft.md) | Draft rules for the shared folder, which `model-store` follows |
 
-## Try it
+## Try the shared folder
+
+You need Rust 1.89 or later. Use `--folder` to try it somewhere temporary.
+
+```bash
+cargo run --release -p model-store -- --folder /tmp/models get --app com.example.app --name vad.gguf --sha256 0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6 --size 1241056 https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/a9b2d61c20ae4ddf3644edb34969e8185a485448/silero-vad-v6.2-F32.gguf
+cargo run --release -p model-store -- --folder /tmp/models list
+```
+
+A second app that asks for the same file gets the copy that's already there.
+Files are only deleted when no app needs them and someone runs `clean --delete`.
+
+## Try shared speech
 
 You need macOS 14 or later, Swift 6, and Hex running with a downloaded model
 selected.
@@ -34,7 +49,7 @@ selected.
 swift run speech-probe recording.wav
 ```
 
-## Use it in an app
+## Use shared speech in an app
 
 ```swift
 import SharedSpeech

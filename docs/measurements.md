@@ -34,3 +34,20 @@ yet measured the saving in a real app.
 swift build
 for i in 1 2 3; do .build/debug/speech-probe clip.wav 10 & done; wait
 ```
+
+## Shared model folder, 25 December 2026
+
+Same Mac, release build.
+
+| Test | Result |
+|---|---|
+| Import Hex's 2.4 GB speech model | 0.9 s, about 1 MB of extra disk space |
+| Second app asks for the same model | 0.8 s, all of it checking the file |
+| Continue a half-finished download from Hugging Face | Correct file |
+| Six programs ask for one file at once | One download |
+| Kill a download, then ask from another program | Continues where it stopped |
+
+The import takes almost no space because macOS lets the copy share the
+original's disk space. That needs both to be on the same disk.
+
+Not tested yet: a real app, an external drive, a power cut.

@@ -180,7 +180,7 @@ The app starts with the checksums and sizes of the files it needs, normally buil
    1. If the blob exists, verify it (section 8) and use it.
    2. Otherwise, download to `partial/<digest>`. The app MAY resume an earlier partial download. If the server sends the whole file instead of the missing part, replace the partial file and do not append to it.
    3. Check the size and checksum of the complete file. If either is wrong, delete it. **If the download had been resumed, try once more from the beginning.** Otherwise, report an error.
-   4. Set the file to read-only (mode `0400`), flush it with `F_FULLFSYNC`, rename it to `blobs/sha256/<digest>`, then flush the folder with `fsync`.
+   4. Set the file to read-only (mode `0400`), flush it with `F_FULLFSYNC`, then take `store.lock`. If the store has moved (section 3.1), start again in the new location. Otherwise, rename the file to `blobs/sha256/<digest>`, flush the folder with `fsync`, and release `store.lock`.
 3. **Describe.** Take `store.lock` and write the model description if there is none.
 
 To import a file that is already on the Mac, copy or clone it to `partial/<digest>` and continue from step 2.3.
