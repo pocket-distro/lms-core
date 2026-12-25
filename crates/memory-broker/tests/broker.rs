@@ -375,3 +375,21 @@ fn an_app_that_will_not_wait_still_gets_memory_that_is_free() {
         }]
     ));
 }
+
+#[test]
+fn one_app_cannot_fill_the_queue() {
+    let mut t = Test::new(10);
+    let lease = t.load(1, 8);
+    t.broker.busy(t.now, 1, lease);
+    for _ in 0..16 {
+        assert_eq!(t.ask(2, 8), []);
+    }
+    assert!(matches!(
+        t.ask(2, 8)[..],
+        [Action::Refuse {
+            why: Refusal::Full { .. },
+            ..
+        }]
+    ));
+    assert_eq!(t.ask(3, 8), []);
+}

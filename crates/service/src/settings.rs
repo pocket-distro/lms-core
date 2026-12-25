@@ -8,7 +8,7 @@ use std::time::Duration;
 const DEFAULT_IDLE: u64 = 5 * 60;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct File {
     /// Memory all models together may use. Half the computer's, if not set.
     memory_limit_bytes: Option<u64>,

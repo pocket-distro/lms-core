@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 const ANSWER: Duration = Duration::from_secs(5);
 /// How often to look for a service that went away.
 const REJOIN: Duration = Duration::from_secs(1);
+/// Longer waits are cut to this, because a time can't be infinitely far away.
+const LONGEST_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error<E = std::convert::Infallible> {
@@ -184,6 +186,7 @@ impl Connection {
             let left = wait.saturating_sub(started.elapsed());
             if sent.is_err() || !self.is_alive() || left.is_zero() {
                 answers.pending.remove(&request);
+                self.alive.store(false, Ordering::SeqCst);
                 drop(answers);
                 // An answer that comes too late could grant memory nobody uses.
                 self.close();
@@ -298,16 +301,9 @@ fn rejoin(inner: &Weak<Inner>) {
     loop {
         std::thread::sleep(REJOIN);
         let Some(inner) = inner.upgrade() else { return };
-        let slots: Vec<_> = inner
-            .slots()
-            .into_iter()
-            .filter(|s| s.is_loaded())
-            .collect();
-        if slots.is_empty() {
-            return;
-        }
-        if inner.connect().is_ok() {
-            slots.iter().for_each(|s| s.rejoin());
+        // Not `all`, which would stop at the first model that is in use.
+        let left = inner.slots().iter().filter(|s| !s.rejoin()).count();
+        if left == 0 {
             return;
         }
     }
@@ -344,8 +340,8 @@ impl Lease {
 /// A model of any type, as the connection sees it.
 trait Slot: Send + Sync {
     fn unload(&self, lease: &Lease);
-    fn is_loaded(&self) -> bool;
-    fn rejoin(&self);
+    /// Whether the service knows about this model, or there is nothing to know.
+    fn rejoin(&self) -> bool;
 }
 
 /// A model that shares memory with other apps.
@@ -382,7 +378,7 @@ impl<T: Send + 'static, E: 'static> SharedModel<T, E> {
     /// is [`Error::NotRunning`], and the app decides whether to go on alone.
     pub fn with<R>(&self, wait: Duration, run: impl FnOnce(&mut T) -> R) -> Result<R, Error<E>> {
         let shared = &*self.0;
-        let until = Instant::now() + wait;
+        let until = Instant::now() + wait.min(LONGEST_WAIT);
         let mut using = shared.take(until)?;
         shared.ensure_loaded(&mut using, until)?;
         let Some(value) = using.value.as_mut() else {
@@ -394,7 +390,7 @@ impl<T: Send + 'static, E: 'static> SharedModel<T, E> {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.0.is_loaded()
+        !matches!(lock(&self.0.state).value, Value::Empty)
     }
 }
 
@@ -449,17 +445,33 @@ impl<T: Send + 'static, E: 'static> Shared<T, E> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+        Ok(self.start_using(&mut state))
+    }
+
+    fn start_using(&self, state: &mut State<T>) -> Using<'_, T, E> {
         let value = match std::mem::replace(&mut state.value, Value::InUse) {
             Value::Idle(value) => Some(value),
             _ => None,
         };
         // The lease stays in the state too, to answer requests to unload.
-        Ok(Using {
+        Using {
             shared: self,
             value,
             lease: state.lease.clone(),
             finished: false,
-        })
+        }
+    }
+
+    /// Asks a restarted service for room for a model that is still loaded, and
+    /// unloads it if there is none. False if there is no service.
+    fn renew(&self, using: &mut Using<'_, T, E>) -> bool {
+        using.lease = None;
+        match self.acquire(Duration::ZERO) {
+            Ok(lease) => self.hold(using, lease),
+            Err(Error::NotRunning | Error::Disconnected) => return false,
+            Err(_) => using.discard(),
+        }
+        true
     }
 
     fn ensure_loaded(&self, using: &mut Using<'_, T, E>, until: Instant) -> Result<(), Error<E>> {
@@ -467,15 +479,9 @@ impl<T: Send + 'static, E: 'static> Shared<T, E> {
             if using.lease.as_ref().is_some_and(Lease::busy) {
                 return Ok(());
             }
-            using.lease = None;
-            // The service went away. A new one may have room as things are.
-            match self.acquire(Duration::ZERO) {
-                Ok(lease) => {
-                    self.hold(using, lease);
-                    return Ok(());
-                }
-                Err(Error::NotRunning | Error::Disconnected) => return Ok(()),
-                Err(_) => using.discard(),
+            self.renew(using);
+            if using.value.is_some() {
+                return Ok(());
             }
         }
         let lease = self
@@ -529,36 +535,25 @@ impl<T: Send + 'static, E: 'static> Slot for Shared<T, E> {
             lease.busy();
             return;
         }
-        state.value = Value::Empty;
-        state.lease = None;
-        lease.released();
+        let using = self.start_using(&mut state);
+        // Freeing a big model takes a while, so others mustn't wait for the lock.
+        drop(state);
+        drop(using);
     }
 
-    fn is_loaded(&self) -> bool {
-        !matches!(lock(&self.state).value, Value::Empty)
-    }
-
-    fn rejoin(&self) {
-        // If it is in use, whoever uses it next will do this.
-        let Ok(mut using) = self.take(Instant::now()) else {
-            return;
-        };
-        if using.value.is_none() {
-            return;
+    fn rejoin(&self) -> bool {
+        let mut state = lock(&self.state);
+        match (&state.value, &state.lease) {
+            (Value::Empty, _) => return true,
+            (_, Some(lease)) if lease.connection.is_alive() => return true,
+            (Value::InUse, _) => return false,
+            _ => {}
         }
-        if !using
-            .lease
-            .as_ref()
-            .is_some_and(|lease| lease.connection.is_alive())
-        {
-            using.lease = None;
-            match self.acquire(Duration::ZERO) {
-                Ok(lease) => self.hold(&mut using, lease),
-                Err(Error::NotRunning | Error::Disconnected) => {}
-                Err(_) => using.discard(),
-            }
-        }
-        using.finished = true;
+        let mut using = self.start_using(&mut state);
+        drop(state);
+        let known = self.renew(&mut using);
+        using.finished = using.value.is_some();
+        known
     }
 }
 

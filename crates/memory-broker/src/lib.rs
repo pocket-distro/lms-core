@@ -16,6 +16,9 @@ const IDLE_WHEN_SHORT: Duration = Duration::from_secs(30);
 /// After this long without an answer, ask another app instead.
 const NO_ANSWER: Duration = Duration::from_secs(10);
 
+/// An app may have this many requests waiting.
+const MOST_WAITING: usize = 16;
+
 /// One connected app.
 pub type Client = u64;
 /// Permission to keep one model in memory.
@@ -139,7 +142,11 @@ impl Broker {
         self.settle(now)
     }
 
-    pub fn acquire(&mut self, now: Instant, request: Request) -> Vec<Action> {
+    pub fn acquire(&mut self, now: Instant, mut request: Request) -> Vec<Action> {
+        let mine = |(waiting, _): &&(Request, Instant)| waiting.client == request.client;
+        if self.waiting.iter().filter(mine).count() >= MOST_WAITING {
+            request.wait = Duration::ZERO;
+        }
         self.waiting.push_back((request, now));
         self.settle(now)
     }

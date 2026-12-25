@@ -13,7 +13,7 @@ use model_store::AppId;
 use settings::Settings;
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, Permissions};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -63,7 +63,8 @@ struct State {
 
 struct Connected {
     outbox: SyncSender<FromService>,
-    stream: UnixStream,
+    /// Shared rather than copied: a background service may only have 256 files open.
+    stream: Arc<UnixStream>,
 }
 
 impl Service {
@@ -254,13 +255,12 @@ fn accept(shared: &Arc<Shared>, listener: &UnixListener) {
 }
 
 /// Talks to one app until it leaves.
-fn serve(shared: &Arc<Shared>, stream: UnixStream) {
-    let (app, mut reader) = match introduce(&stream) {
+fn serve(shared: &Shared, stream: UnixStream) {
+    let stream = Arc::new(stream);
+    let mut reader = BufReader::new(&*stream);
+    let app = match introduce(&stream, &mut reader) {
         Ok(introduced) => introduced,
         Err(reason) => return reject(&stream, reason),
-    };
-    let (Ok(writing), Ok(kept)) = (stream.try_clone(), stream.try_clone()) else {
-        return;
     };
     let (outbox, messages) = sync_channel(MOST_UNSENT);
     let client = {
@@ -279,7 +279,7 @@ fn serve(shared: &Arc<Shared>, stream: UnixStream) {
             client,
             Connected {
                 outbox,
-                stream: kept,
+                stream: stream.clone(),
             },
         );
         state.send(
@@ -290,7 +290,8 @@ fn serve(shared: &Arc<Shared>, stream: UnixStream) {
         );
         client
     };
-    let writer = std::thread::spawn(move || write(writing, &messages));
+    let writing = stream.clone();
+    let writer = std::thread::spawn(move || write(&writing, &messages));
 
     while let Ok(Some(message)) = protocol::read::<ToService>(&mut reader) {
         let now = Instant::now();
@@ -337,22 +338,21 @@ fn serve(shared: &Arc<Shared>, stream: UnixStream) {
     let _ = writer.join();
 }
 
-fn introduce(stream: &UnixStream) -> Result<(AppId, BufReader<UnixStream>), String> {
+fn introduce(stream: &UnixStream, reader: &mut impl BufRead) -> Result<AppId, String> {
     let failed = |error: io::Error| error.to_string();
     if system::user_of(stream).map_err(failed)? != system::this_user() {
         return Err("this service belongs to another user".into());
     }
     stream.set_read_timeout(Some(PATIENCE)).map_err(failed)?;
     stream.set_write_timeout(Some(PATIENCE)).map_err(failed)?;
-    let mut reader = BufReader::new(stream.try_clone().map_err(failed)?);
-    match protocol::read(&mut reader) {
+    match protocol::read(reader) {
         Ok(Some(ToService::Hello {
             version: protocol::VERSION,
             app,
         })) => {
             let app = app.parse().map_err(|error| format!("{error}"))?;
             stream.set_read_timeout(None).map_err(failed)?;
-            Ok((app, reader))
+            Ok(app)
         }
         Ok(Some(ToService::Hello { version, .. })) => Err(format!(
             "this service speaks version {}, not {version}",
@@ -367,7 +367,7 @@ fn reject(mut stream: &UnixStream, reason: String) {
     let _ = stream.write_all(&protocol::line(&FromService::Rejected { reason }));
 }
 
-fn write(mut stream: UnixStream, messages: &Receiver<FromService>) {
+fn write(mut stream: &UnixStream, messages: &Receiver<FromService>) {
     for message in messages {
         if stream.write_all(&protocol::line(&message)).is_err() {
             // Ends the thread that reads from this app too.

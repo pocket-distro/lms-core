@@ -259,6 +259,56 @@ fn a_restarted_service_learns_about_idle_models_without_being_asked() {
 }
 
 #[test]
+fn a_model_in_use_during_a_restart_is_counted_again_afterwards() {
+    let mut f = fixture(10, 600);
+    let total = Arc::new(AtomicU64::new(0));
+    let a = model(&app(&f, "a"), 6, &total, 10);
+    a.with(LONG, |_| {
+        drop(f.service.take());
+        f.service = Some(Service::start(&f.folder).unwrap());
+        // Long enough for the client to look for the new service while busy.
+        std::thread::sleep(Duration::from_millis(1500));
+    })
+    .unwrap();
+    let other = app(&f, "b");
+    wait_until("the model is counted again", || {
+        other.status().unwrap().used == 6
+    });
+}
+
+#[test]
+fn waiting_without_a_limit_is_allowed() {
+    let f = fixture(10, 600);
+    let total = Arc::new(AtomicU64::new(0));
+    let a = model(&app(&f, "a"), 6, &total, 10);
+    a.with(Duration::MAX, |_| ()).unwrap();
+}
+
+#[test]
+fn a_misspelled_setting_is_reported() {
+    let f = fixture(10, 600);
+    let other = f._dir.path().join("Other");
+    fs::create_dir(&other).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(other.join("settings.json"), r#"{"memory_limit":5}"#).unwrap();
+    let error = Service::start(&other).err().unwrap().to_string();
+    assert!(error.contains("settings.json"), "{error}");
+}
+
+#[test]
+fn many_connected_apps_use_few_file_handles() {
+    let f = fixture(10, 600);
+    let open = || fs::read_dir("/dev/fd").unwrap().count();
+    let before = open();
+    let clients: Vec<_> = (0..20).map(|n| app(&f, &format!("a{n}"))).collect();
+    clients.iter().for_each(|c| assert!(c.status().is_ok()));
+    // Two on this side (the client reads and writes), one in the service. Other
+    // tests run in this process too, so leave them some room.
+    let each = (open().saturating_sub(before)) / clients.len();
+    assert!(each <= 3, "{each} handles for each app");
+}
+
+#[test]
 fn a_folder_open_to_other_users_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
