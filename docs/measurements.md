@@ -51,3 +51,32 @@ The import takes almost no space because macOS lets the copy share the
 original's disk space. That needs both to be on the same disk.
 
 Not tested yet: a real app, an external drive, a power cut.
+
+## Shared speech service, 25 December 2026
+
+Same Mac, release build. A Rust program and a Swift program each send the
+4.7-second clip 20 times, at the same moment, to one service.
+
+| Test | Parakeet Unified (0.7 GB) | Cohere Transcribe 2 (2.4 GB) |
+|---|---|---|
+| Correct answers | 40 of 40 | 40 of 40 |
+| Loaded copies of the model | 1 | 1 |
+| One request, nobody else asking | about 70 ms | about 160 ms |
+| Median with both programs asking | 135 ms | 303 ms |
+| Longest wait with both asking | 140 ms | 308 ms |
+| First request, including loading | 0.3 s | 0.3 to 0.7 s |
+| First request after idle unloading | 0.1 s | 0.2 to 0.3 s |
+
+- The very first Parakeet request on this Mac took 4.8 s, and 0.3 s in a later run
+  of the service. We think macOS was preparing the GPU code, but didn't check.
+- The Swift program used 4 MB of memory.
+- **We can't show yet how much memory this saves.** The service counts a model as
+  its file size plus a quarter, which is an estimate. macOS reported only about
+  160 MB for the service, because its figure leaves out model files the engine
+  maps from disk.
+- After unloading, the service still held about 90 MB.
+- **Cohere Transcribe 2 refuses Hindi.** Its file lists 14 languages: Arabic,
+  Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean,
+  Polish, Portuguese, Spanish and Vietnamese.
+
+Not tested yet: a real app, real voices, any Indian language, running for days.

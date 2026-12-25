@@ -11,10 +11,13 @@ public struct Transcript: Sendable, Equatable {
     public var text: String
     /// The model that produced the text, when known.
     public var model: String?
+    /// False if the model stopped before the end of the audio.
+    public var isComplete: Bool
 
-    public init(text: String, model: String? = nil) {
+    public init(text: String, model: String? = nil, isComplete: Bool = true) {
         self.text = text
         self.model = model
+        self.isComplete = isComplete
     }
 }
 
@@ -28,6 +31,8 @@ public enum SharedSpeechError: Error, Equatable, Sendable {
     case untrustedDiscovery
     /// The provider refused the request, with its own error code.
     case refused(status: Int, code: String)
+    /// The provider couldn't do it. The reason is written for the user.
+    case failed(String)
     /// The provider's reply couldn't be understood.
     case invalidResponse
     /// The provider couldn't be reached, or didn't answer in time.

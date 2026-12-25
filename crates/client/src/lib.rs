@@ -5,6 +5,9 @@
 //! while. It is never unloaded while in use.
 
 pub mod protocol;
+mod speech;
+
+pub use speech::{SpeechError, Transcript};
 
 use protocol::{FromService, Reason, Status, ToService};
 use std::collections::HashMap;

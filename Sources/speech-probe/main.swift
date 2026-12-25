@@ -1,4 +1,5 @@
-// speech-probe FILE [RUNS]: transcribes an audio file with the shared model and
+// speech-probe [--service FOLDER] FILE [RUNS]: transcribes an audio file with
+// the model in Hex, or in the shared model service that runs in FOLDER, and
 // prints the text, the time taken and this process's memory use.
 import AVFoundation
 import Foundation
@@ -39,22 +40,33 @@ func footprintMB() -> Double {
     return result == 0 ? Double(info.ri_phys_footprint) / 1_048_576 : 0
 }
 
-let arguments = CommandLine.arguments
+var arguments = CommandLine.arguments
+var service: URL?
+if arguments.count > 2, arguments[1] == "--service" {
+    service = URL(fileURLWithPath: arguments[2])
+    arguments.removeSubrange(1...2)
+}
 guard arguments.count >= 2 else {
-    print("usage: speech-probe FILE [RUNS]")
+    print("usage: speech-probe [--service FOLDER] FILE [RUNS]")
     exit(2)
 }
 do {
     let audio = try samples(from: URL(fileURLWithPath: arguments[1]))
-    let speech = HexTranscriber()
-    let selection = try await speech.selection()
-    print("model \(selection.model), language \(selection.language), audio \(audio.count / 16) ms")
-    let warming = ContinuousClock.now
-    try await speech.warmUp()
-    print("warm-up: \(Int((ContinuousClock.now - warming) / .milliseconds(1))) ms")
+    let speech: any SpeechTranscriber
+    if let service {
+        speech = ServiceTranscriber(folder: service)
+    } else {
+        let hex = HexTranscriber()
+        let selection = try await hex.selection()
+        print("model \(selection.model), language \(selection.language), audio \(audio.count / 16) ms")
+        let warming = ContinuousClock.now
+        try await hex.warmUp()
+        print("warm-up: \(Int((ContinuousClock.now - warming) / .milliseconds(1))) ms")
+        speech = hex
+    }
     for run in 1...max(1, arguments.count > 2 ? Int(arguments[2]) ?? 1 : 1) {
         let start = ContinuousClock.now
-        let result = try await speech.transcribe(audio)
+        let result = try await speech.transcribe(audio, language: nil)
         let took = (ContinuousClock.now - start) / .milliseconds(1)
         print("run \(run): \(Int(took)) ms: \(result.text)")
     }

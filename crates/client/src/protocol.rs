@@ -8,6 +8,8 @@ use std::path::PathBuf;
 pub const VERSION: u32 = 1;
 /// Longer lines are refused, so a broken app can't fill the memory.
 pub const MAX_LINE: u64 = 64 * 1024;
+/// Ten minutes of sound. Split anything longer.
+pub const MAX_SAMPLES: u64 = 10 * 60 * 16_000;
 
 /// The service's folder, unless the user runs it with another one.
 pub fn default_folder() -> Option<PathBuf> {
@@ -48,6 +50,15 @@ pub enum ToService {
     Status {
         request: u64,
     },
+    /// Turn speech into text. Right after this line come `samples` numbers,
+    /// each a little-endian 32-bit float: 16 kHz mono sound between -1 and 1.
+    /// Closing the connection cancels the request.
+    Transcribe {
+        request: u64,
+        samples: u64,
+        /// Such as `hi`. Without one, the user's setting or the model decides.
+        language: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,6 +91,19 @@ pub enum FromService {
     Status {
         request: u64,
         status: Status,
+    },
+    Transcript {
+        request: u64,
+        text: String,
+        /// What the model heard or was told, if known.
+        language: Option<String>,
+        /// False if the model stopped before the end of the sound.
+        complete: bool,
+    },
+    /// The speech request didn't work. The reason is for the user.
+    Failed {
+        request: u64,
+        reason: String,
     },
     /// Something a newer service says. Ignore it.
     #[serde(other)]

@@ -6,9 +6,9 @@ Local AI apps are great, but each one downloads and loads its own models. Three
 apps can mean three downloads and three models in memory, even when they do the
 same job. This project lets apps share one.
 
-> **Status: early experiment, macOS only.** The shared model folder works, but no
-> app uses it yet. Sharing a loaded speech model works only while
-> [Hex](https://github.com/anomalyco/hex) is running. Everything here may change.
+> **Status: early experiment, macOS only.** The shared folder, memory limit and
+> speech service work in our tests, but no real app uses them yet. Everything
+> here may change.
 
 ## How we're building it
 
@@ -23,8 +23,10 @@ model as before.
 | Part | What it does |
 |---|---|
 | `model-store` | Rust library and command-line tool for one shared folder of models |
-| `SharedSpeech` | Swift package that turns speech into text with a model another app already has loaded |
-| `speech-probe` | Command-line tool to try it |
+| `model-service` | Background service: one memory limit for all apps, and one speech model they share |
+| `model-client` | Rust library for apps that use the service |
+| `SharedSpeech` | Swift package for apps that use the service, or the model loaded in [Hex](https://github.com/anomalyco/hex) |
+| `speech-probe` | Command-line tool to try `SharedSpeech` |
 | [`docs/measurements.md`](docs/measurements.md) | What we measured, and how |
 | [`docs/model-store-spec-draft.md`](docs/model-store-spec-draft.md) | Draft rules for the shared folder, which `model-store` follows |
 
@@ -42,32 +44,75 @@ Files are only deleted when no app needs them and someone runs `clean --delete`.
 
 ## Try shared speech
 
-You need macOS 14 or later, Swift 6, and Hex running with a downloaded model
-selected.
+You need macOS 14 or later, Rust, CMake, Swift 6 and a speech model that
+[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) can run, as a
+GGUF file. Choose the model, then start the service:
 
 ```bash
-swift run speech-probe recording.wav
+cargo run --release -p model-service -- use model.gguf --language en
+cargo run --release -p model-service -- run
 ```
+
+In another terminal, use it from a Rust app and a Swift app. The recording must
+be a 16 kHz mono WAV file for the Rust one.
+
+```bash
+cargo run --release -p model-client --example transcribe -- recording.wav
+swift run speech-probe --service "$HOME/Library/Application Support/LocalModelService" recording.wav
+cargo run --release -p model-service -- status
+```
+
+The model loads when an app first needs it, and unloads after five minutes
+without use or when another app needs the memory. To change that, edit
+`settings.json` in `~/Library/Application Support/LocalModelService`. The service
+picks up changes at once.
+
+| Setting | Meaning | If not set |
+|---|---|---|
+| `memoryLimitBytes` | Memory all shared models may use together | Half of the Mac's memory |
+| `idleSeconds` | Unload a model after this long without use | 300 |
+| `modelStore` | The shared model folder | `model-store`'s usual folder |
+
+Without `--service`, `speech-probe` uses the model loaded in Hex instead.
 
 ## Use shared speech in an app
 
 ```swift
 import SharedSpeech
 
-let speech = FallbackTranscriber(primary: HexTranscriber()) {
+let speech = FallbackTranscriber(primary: ServiceTranscriber()) {
     try MyOwnEngine()   // created only if sharing fails
 }
 let result = try await speech.transcribe(samples, language: nil)   // 16 kHz mono
 ```
 
 `MyOwnEngine` is your existing engine, wrapped to conform to `SpeechTranscriber`.
-Call `HexTranscriber.warmUp()` when the user starts speaking: the first
-transcription after a quiet spell is slower.
 
-`HexTranscriber` uses whichever model the user picked in Hex. It never downloads
-or switches models, and audio is only sent to `127.0.0.1`.
+In Rust:
+
+```rust
+let client = model_client::Client::new("com.example.app");   // lowercase
+let result = client.transcribe(&samples, None, Duration::from_secs(60), &cancel)?;
+```
+
+An app that loads its own models can still share the memory limit, with
+`Client::model`. It says how much memory the model needs and how to load it, and
+the service says when to unload it.
 
 **Limits**
+
+- The user starts the service. It doesn't start by itself yet.
+- Results are final text only, for ten minutes of sound at most.
+- Any program the user runs can connect. The service protects against mistakes
+  and other users, not against malicious programs in the user's own account.
+- Apps in the macOS App Sandbox can't connect yet.
+
+### With the model in Hex
+
+`HexTranscriber` works while Hex is running with a downloaded model selected.
+Call `warmUp()` when the user starts speaking: the first transcription after a
+quiet spell is slower. It uses whichever model the user picked in Hex. It never
+downloads or switches models, and audio is only sent to `127.0.0.1`.
 
 - Hex takes one clip at a time. Other apps wait their turn, and turns aren't
   shared out evenly.
@@ -77,7 +122,8 @@ or switches models, and audio is only sent to `127.0.0.1`.
 
 ## Credits
 
-Speech sharing uses the local API built by the
+Speech runs on [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp).
+Sharing through Hex uses the local API built by the
 [Hex](https://github.com/anomalyco/hex) developers. This project isn't
 affiliated with Hex.
 

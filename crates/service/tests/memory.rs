@@ -14,6 +14,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// The tests hold both ends, and macOS allows a program 256 files by default.
+fn allow_many_handles() {
+    let more = libc::rlimit {
+        rlim_cur: 2048,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: `more` is valid for the whole call.
+    let result = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const more) };
+    assert_eq!(result, 0);
+}
+
+/// Held by tests that open or count many file handles.
+static HANDLES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const LONG: Duration = Duration::from_secs(20);
 
 struct Fixture {
@@ -297,10 +310,12 @@ fn a_misspelled_setting_is_reported() {
 
 #[test]
 fn many_connected_apps_use_few_file_handles() {
+    let _alone = HANDLES.lock();
+    allow_many_handles();
     let f = fixture(10, 600);
     let open = || fs::read_dir("/dev/fd").unwrap().count();
     let before = open();
-    let clients: Vec<_> = (0..20).map(|n| app(&f, &format!("a{n}"))).collect();
+    let clients: Vec<_> = (0..80).map(|n| app(&f, &format!("a{n}"))).collect();
     clients.iter().for_each(|c| assert!(c.status().is_ok()));
     // Two on this side (the client reads and writes), one in the service. Other
     // tests run in this process too, so leave them some room.
@@ -400,4 +415,31 @@ fn a_crashed_app_frees_its_memory() {
     helper.kill().unwrap();
     helper.wait().unwrap();
     a.with(LONG, |_| ()).unwrap();
+}
+
+#[test]
+fn silent_connections_cannot_use_up_every_file_handle() {
+    let _alone = HANDLES.lock();
+    allow_many_handles();
+    let f = fixture(10, 600);
+    let silent: Vec<_> = (0..260)
+        .map(|_| {
+            // Refused for a moment while many others wait to be let in.
+            loop {
+                if let Ok(stream) = UnixStream::connect(f.folder.join("service.sock")) {
+                    break stream;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .collect();
+    // It was turned away if there is something to read, or it is closed.
+    wait_until("some are turned away", || {
+        silent.iter().any(|mut stream| {
+            stream.set_nonblocking(true).unwrap();
+            stream.read(&mut [0; 200]).is_ok()
+        })
+    });
+    drop(silent);
+    wait_until("apps can connect again", || app(&f, "a").status().is_ok());
 }

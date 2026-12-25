@@ -4,21 +4,28 @@
 //! rules for sharing are in `memory-broker`; this crate gives them a clock,
 //! connections and settings.
 
+pub mod engine;
+mod queue;
 mod settings;
+mod speech;
 mod system;
+
+pub use settings::choose_speech_model;
+pub use speech::{Cancel, Engine, Loader, Text};
 
 use memory_broker::{Action, Broker, Refusal, Request};
 use model_client::protocol::{self, FromService, LoadedModel, Reason, Status, ToService};
 use model_store::AppId;
 use settings::Settings;
+use speech::{Job, Jobs};
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, Permissions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -27,7 +34,8 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(250);
 /// An app has this long to introduce itself, or to take in a message.
 const PATIENCE: Duration = Duration::from_secs(5);
-const MOST_CLIENTS: usize = 256;
+/// Each takes a file handle, and macOS allows a program 256 by default.
+const MOST_CLIENTS: usize = 200;
 /// An app that lets this many messages pile up is disconnected.
 const MOST_UNSENT: usize = 1024;
 
@@ -46,12 +54,16 @@ pub struct Service {
     shared: Arc<Shared>,
     socket: PathBuf,
     threads: Vec<JoinHandle<()>>,
+    speech: Option<JoinHandle<()>>,
     /// Keeps a second service out of this folder.
     _lock: File,
 }
 
 struct Shared {
     stopping: AtomicBool,
+    /// Also those that haven't said who they are.
+    connections: AtomicUsize,
+    jobs: Jobs,
     state: Mutex<State>,
 }
 
@@ -59,16 +71,29 @@ struct State {
     broker: Broker,
     clients: HashMap<u64, Connected>,
     last_client: u64,
+    speech: Option<settings::Speech>,
 }
 
 struct Connected {
     outbox: SyncSender<FromService>,
     /// Shared rather than copied: a background service may only have 256 files open.
     stream: Arc<UnixStream>,
+    /// Stops the speech work this app asked for.
+    cancel: Cancel,
 }
 
 impl Service {
+    /// Shares memory only.
     pub fn start(folder: &Path) -> Result<Self, Error> {
+        Self::start_with(folder, None)
+    }
+
+    /// Shares memory, and one speech model that `load` loads.
+    pub fn start_with_speech(folder: &Path, load: Loader) -> Result<Self, Error> {
+        Self::start_with(folder, Some(load))
+    }
+
+    fn start_with(folder: &Path, load: Option<Loader>) -> Result<Self, Error> {
         let at = |path: &Path| {
             let path = path.to_owned();
             move |error| Error::Io(path, error)
@@ -112,14 +137,24 @@ impl Service {
         let broker = Broker::new(settings.memory_limit, settings.idle_after);
         let shared = Arc::new(Shared {
             stopping: AtomicBool::new(false),
+            connections: AtomicUsize::new(0),
+            jobs: speech::jobs(),
             state: Mutex::new(State {
                 broker,
                 clients: HashMap::new(),
                 last_client: 0,
+                speech: settings.speech.clone(),
             }),
         });
         let accepting = shared.clone();
         let ticking = shared.clone();
+        let speech = load.map(|load| {
+            let (shared, folder) = (shared.clone(), folder.to_owned());
+            std::thread::spawn(move || speech::work(&shared, &folder, load))
+        });
+        if speech.is_none() {
+            shared.jobs.close();
+        }
         let folder = folder.to_owned();
         let threads = vec![
             std::thread::spawn(move || accept(&accepting, &listener)),
@@ -129,6 +164,7 @@ impl Service {
             shared,
             socket,
             threads,
+            speech,
             _lock: lock,
         })
     }
@@ -137,12 +173,19 @@ impl Service {
 impl Drop for Service {
     fn drop(&mut self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
+        self.shared.jobs.close();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
         let _ = fs::remove_file(&self.socket);
         for (_, client) in self.shared.state().clients.drain() {
+            client.cancel.cancel();
             let _ = client.stream.shutdown(Shutdown::Both);
+        }
+        // Last, because it is an app too: it may be waiting for memory, and
+        // losing its connection ends that.
+        if let Some(speech) = self.speech.take() {
+            let _ = speech.join();
         }
     }
 }
@@ -225,6 +268,7 @@ fn tick(shared: &Shared, folder: &Path, mut settings: Settings) {
                         .broker
                         .configure(now, new.memory_limit, new.idle_after);
                     state.carry_out(actions);
+                    state.speech.clone_from(&new.speech);
                     settings = new;
                 }
             }
@@ -249,8 +293,19 @@ fn accept(shared: &Arc<Shared>, listener: &UnixListener) {
             std::thread::sleep(TICK);
             continue;
         };
-        let shared = shared.clone();
-        std::thread::spawn(move || serve(&shared, stream));
+        if shared.connections.fetch_add(1, Ordering::SeqCst) >= MOST_CLIENTS {
+            shared.connections.fetch_sub(1, Ordering::SeqCst);
+            reject(&stream, "too many apps are connected".into());
+            continue;
+        }
+        let serving = shared.clone();
+        let started = std::thread::Builder::new().spawn(move || {
+            serve(&serving, stream);
+            serving.connections.fetch_sub(1, Ordering::SeqCst);
+        });
+        if started.is_err() {
+            shared.connections.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -263,15 +318,12 @@ fn serve(shared: &Shared, stream: UnixStream) {
         Err(reason) => return reject(&stream, reason),
     };
     let (outbox, messages) = sync_channel(MOST_UNSENT);
+    let cancel = Cancel::default();
     let client = {
         let mut state = shared.state();
         // Checked under the lock, so stopping can't miss a new client.
         if shared.is_stopping() {
             return;
-        }
-        if state.clients.len() >= MOST_CLIENTS {
-            drop(state);
-            return reject(&stream, "too many apps are connected".into());
         }
         state.last_client += 1;
         let client = state.last_client;
@@ -280,6 +332,7 @@ fn serve(shared: &Shared, stream: UnixStream) {
             Connected {
                 outbox,
                 stream: stream.clone(),
+                cancel: cancel.clone(),
             },
         );
         state.send(
@@ -294,10 +347,47 @@ fn serve(shared: &Shared, stream: UnixStream) {
     let writer = std::thread::spawn(move || write(&writing, &messages));
 
     while let Ok(Some(message)) = protocol::read::<ToService>(&mut reader) {
+        // Before the lock, because reading the sound takes a while.
+        if let ToService::Transcribe {
+            request,
+            samples,
+            language,
+        } = message
+        {
+            // Sound is sent in one go, so a long pause means it won't come.
+            let _ = stream.set_read_timeout(Some(PATIENCE));
+            let Ok(audio) = read_sound(&mut reader, samples) else {
+                break;
+            };
+            let _ = stream.set_read_timeout(None);
+            let refused = match audio {
+                Ok(audio) => {
+                    let job = Job {
+                        client,
+                        request,
+                        audio,
+                        language,
+                        cancel: cancel.clone(),
+                    };
+                    let pushed = shared.jobs.push(app.as_str(), client, job);
+                    pushed
+                        .err()
+                        .map(|_| "This app already has too many requests waiting.")
+                }
+                Err(reason) => Some(reason),
+            };
+            if let Some(reason) = refused {
+                let reason = reason.into();
+                shared
+                    .state()
+                    .send(client, FromService::Failed { request, reason });
+            }
+            continue;
+        }
         let now = Instant::now();
         let mut state = shared.state();
         let actions = match message {
-            ToService::Hello { .. } => break,
+            ToService::Hello { .. } | ToService::Transcribe { .. } => break,
             ToService::Acquire {
                 request,
                 model,
@@ -328,6 +418,8 @@ fn serve(shared: &Shared, stream: UnixStream) {
     }
 
     let _ = stream.shutdown(Shutdown::Both);
+    cancel.cancel();
+    shared.jobs.remove_client(client);
     {
         let mut state = shared.state();
         // Dropping the outbox ends the writer.
@@ -375,4 +467,31 @@ fn write(mut stream: &UnixStream, messages: &Receiver<FromService>) {
             return;
         }
     }
+}
+
+/// Reads all of it even if it is no use, because the next message comes after
+/// it. The outer error means the connection is lost.
+fn read_sound(
+    reader: &mut impl BufRead,
+    samples: u64,
+) -> io::Result<Result<Vec<f32>, &'static str>> {
+    let length = samples.checked_mul(4).ok_or(io::ErrorKind::InvalidData)?;
+    let mut bytes = Vec::new();
+    let mut sound = reader.take(length);
+    if samples > protocol::MAX_SAMPLES {
+        io::copy(&mut sound, &mut io::sink())?;
+        return Ok(Err(
+            "That is more than 10 minutes of sound. Send it in parts.",
+        ));
+    }
+    sound.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let (numbers, _) = bytes.as_chunks::<4>();
+    let audio: Vec<f32> = numbers.iter().map(|n| f32::from_le_bytes(*n)).collect();
+    if audio.iter().any(|sample| !sample.is_finite()) {
+        return Ok(Err("That is not sound: some samples are not numbers."));
+    }
+    Ok(Ok(audio))
 }

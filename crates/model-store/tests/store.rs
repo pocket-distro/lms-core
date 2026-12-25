@@ -194,12 +194,18 @@ fn follows_a_moved_store_but_never_recreates_one_on_an_unplugged_drive() {
 fn adds_to_and_removes_from_only_its_own_claim() {
     let f = fixture();
     let (x, y) = (digest(b"x"), digest(b"y"));
-    f.store.claim(&app("a"), "A", &[x.clone()]).unwrap();
+    f.store
+        .claim(&app("a"), "A", std::slice::from_ref(&x))
+        .unwrap();
     f.store
         .claim(&app("a"), "A", &[y.clone(), x.clone()])
         .unwrap();
-    f.store.claim(&app("b"), "B", &[x.clone()]).unwrap();
-    f.store.unclaim(&app("a"), &[x.clone()]).unwrap();
+    f.store
+        .claim(&app("b"), "B", std::slice::from_ref(&x))
+        .unwrap();
+    f.store
+        .unclaim(&app("a"), std::slice::from_ref(&x))
+        .unwrap();
     assert_eq!(f.store.claimed(&app("a")).unwrap(), [y]);
     assert_eq!(f.store.claimed(&app("b")).unwrap(), [x]);
 }

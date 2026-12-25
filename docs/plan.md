@@ -8,16 +8,14 @@ use it: Hex, Skyfall and Jan.
 
 ```text
 crates/model-store/     shared model folder: library and command-line tool
-crates/memory-broker/   one memory limit for every app          (milestone 2)
-crates/service/         the background service, with speech     (milestone 3)
-crates/client/          Rust client for apps such as Hex and Jan (milestone 3)
+crates/memory-broker/   rules for one memory limit for every app
+crates/service/         the background service, with speech
+crates/client/          Rust client for apps such as Hex and Jan
 Sources/SharedSpeech/   Swift client for apps such as Skyfall
 docs/                   spec draft, measurements, this plan
 ```
 
-Folders marked with a milestone don't exist yet.
-
-## Step 1: the service
+## Step 1: the service (built, not yet used by a real app)
 
 | Milestone | Done when |
 |---|---|
@@ -31,6 +29,12 @@ Folders marked with a milestone don't exist yet.
 3. Adapt Jan, and let Hex's meeting notes use the same LLM.
 4. Update the spec from what worked, and publish builds and measurements.
 
+## Not built yet
+
+- Starting the service automatically. For now the user starts it.
+- Live text while someone is still speaking.
+- Access for apps in the macOS App Sandbox.
+
 ## Decisions
 
 - **The [spec draft](model-store-spec-draft.md) is the contract for milestone 1.**
@@ -39,5 +43,8 @@ Folders marked with a milestone don't exist yet.
   resolves links to the real file before checking permissions, so a shared links
   folder wouldn't give it access.
 - **The user chooses the speech model.** Parakeet doesn't cover Hindi or other
-  Indian languages, so it can't be the only option.
+  Indian languages, and neither does Cohere Transcribe 2, so users need others.
+- **Speech obeys the same memory limit as everything else.** The service asks
+  itself for memory the way any app would.
+- **Each speech request has its own connection.** Closing it cancels the request.
 - **macOS first.** Linux and Windows need their own locking and deletion rules.
