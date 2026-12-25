@@ -1,0 +1,16 @@
+[package]
+name = "model-client"
+version = "0.1.0"
+description = "Lets an app share models and memory with other local AI apps"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
